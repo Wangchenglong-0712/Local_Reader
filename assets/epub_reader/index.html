@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>EPUB Reader</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #FAF6EF; }
+  #viewer { width: 100%; height: 100%; }
+  #status {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font: 14px -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif; color: #888;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="viewer"></div>
+<div id="status">正在加载…</div>
+<script src="jszip.min.js"></script>
+<script src="epub.min.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var params = new URLSearchParams(location.search);
+  var bookUrl = params.get('book') || '';
+  var startLocator = params.get('start') || '';
+  var rendition = null;
+  var book = null;
+  var locationsReady = false;
+
+  var THEMES = {
+    paper: { bg: '#FAF6EF', fg: '#2B2B2B' },
+    green: { bg: '#DCE8D2', fg: '#26352B' },
+    dark:  { bg: '#121212', fg: '#B3B3B3' },
+    black: { bg: '#000000', fg: '#9A9A9A' }
+  };
+
+  function post(msg) {
+    try {
+      if (window.EpubBridge && window.EpubBridge.postMessage) {
+        window.EpubBridge.postMessage(JSON.stringify(msg));
+      }
+    } catch (e) { /* 忽略桥接异常 */ }
+  }
+
+  function setStatus(text) {
+    var el = document.getElementById('status');
+    if (!el) return;
+    if (!text) {
+      el.style.display = 'none';
+    } else {
+      el.style.display = 'flex';
+      el.textContent = text;
+    }
+  }
+
+  function sendLocation() {
+    if (!rendition) return;
+    var loc = rendition.currentLocation();
+    if (!loc || !loc.start || !loc.start.cfi) return;
+    var cfi = loc.start.cfi;
+    var percent = null;
+    if (locationsReady && book && book.locations) {
+      var p = book.locations.percentageFromCfi(cfi);
+      if (typeof p === 'number' && !isNaN(p)) percent = p;
+    }
+    post({ type: 'relocated', locator: cfi, percent: percent });
+  }
+
+  function attachGestures(view) {
+    var doc = (view && view.contents && view.contents.document) || (view && view.document);
+    if (!doc || doc.__appGesturesBound) return;
+    doc.__appGesturesBound = true;
+
+    var startX = 0, startY = 0, startT = 0, tracking = false;
+
+    doc.addEventListener('touchstart', function (e) {
+      if (!e.touches || e.touches.length !== 1) { tracking = false; return; }
+      tracking = true;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      startT = Date.now();
+    }, { passive: true });
+
+    doc.addEventListener('touchend', function (e) {
+      if (!tracking) return;
+      tracking = false;
+      var t = e.changedTouches && e.changedTouches[0];
+      if (!t) return;
+      var dx = t.clientX - startX;
+      var dy = t.clientY - startY;
+      var dt = Date.now() - startT;
+      if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.5 && dt < 800) {
+        if (dx < 0) { rendition.next(); } else { rendition.prev(); }
+        return;
+      }
+      if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && dt < 400) {
+        var w = doc.documentElement.clientWidth || window.innerWidth;
+        var x = t.clientX;
+        if (x < w * 0.28) { rendition.prev(); }
+        else if (x > w * 0.72) { rendition.next(); }
+        else { post({ type: 'centerTap' }); }
+      }
+    }, { passive: true });
+  }
+
+  function applySettings(s) {
+    if (!rendition || !s) return;
+    var theme = THEMES[s.theme] || THEMES.paper;
+    document.body.style.background = theme.bg;
+    var viewer = document.getElementById('viewer');
+    if (viewer) viewer.style.background = theme.bg;
+    try {
+      rendition.themes.register('app-current', {
+        'html, body': { background: theme.bg + ' !important', color: theme.fg + ' !important' },
+        'p, div, span, li, blockquote': { color: theme.fg + ' !important' }
+      });
+      rendition.themes.select('app-current');
+      rendition.themes.fontSize((s.fontSize || 20) + 'px');
+      rendition.themes.override('line-height', String(s.lineHeight || 1.7));
+    } catch (e) {
+      post({ type: 'error', message: String((e && e.message) || e) });
+    }
+  }
+
+  window.__applySettings = applySettings;
+  window.__goTo = function (locator) {
+    if (!rendition) return;
+    if (locator && typeof locator === 'string' && locator.indexOf('epubcfi') === 0) {
+      try { rendition.display(locator); } catch (e) { rendition.display(); }
+    } else {
+      rendition.display();
+    }
+  };
+  window.__next = function () { if (rendition) rendition.next(); };
+  window.__prev = function () { if (rendition) rendition.prev(); };
+
+  if (!bookUrl) {
+    setStatus('未找到书籍文件');
+    post({ type: 'error', message: 'missing book url' });
+    return;
+  }
+
+  try {
+    book = ePub(bookUrl);
+    rendition = book.renderTo('viewer', {
+      width: '100%',
+      height: '100%',
+      flow: 'paginated',
+      spread: 'none',
+      allowScriptedContent: true
+    });
+    rendition.on('relocated', function () { sendLocation(); });
+    rendition.on('rendered', function (section, view) {
+      try { attachGestures(view); } catch (e) { /* 忽略手势绑定失败 */ }
+    });
+    rendition.on('displayError', function (err) {
+      post({ type: 'error', message: String((err && err.message) || err) });
+    });
+
+    book.ready.then(function () {
+      setStatus('');
+      return rendition.display(startLocator || undefined);
+    }).then(function () {
+      post({ type: 'ready' });
+      return book.locations.generate(1500);
+    }).then(function () {
+      locationsReady = true;
+      sendLocation();
+    }).catch(function (err) {
+      setStatus('加载失败');
+      post({ type: 'error', message: String((err && err.message) || err) });
+    });
+  } catch (err) {
+    setStatus('加载失败');
+    post({ type: 'error', message: String((err && err.message) || err) });
+  }
+})();
+</script>
+</body>
+</html>
