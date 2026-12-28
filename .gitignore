@@ -1,9 +1,3 @@
-# Local toolchains (Flutter SDK / Android SDK / JDK) - not tracked
-.tooling/
-
-# Downloaded archives
-*.zip
-
 # Flutter / Dart / Gradle build artifacts
 .dart_tool/
 .packages
@@ -18,6 +12,9 @@ android/app/release/
 *.iml
 .idea/
 .vscode/
+
+# Downloaded archives
+*.zip
 
 # OS files
 Thumbs.db
