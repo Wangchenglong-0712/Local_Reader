@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>EPUB Reader</title>
 <style>
-  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #FAF6EF; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #FAF6EF; touch-action: pan-y; }
   #viewer { width: 100%; height: 100%; }
   #status {
     position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -36,6 +36,16 @@
     dark:  { bg: '#121212', fg: '#B3B3B3' },
     black: { bg: '#000000', fg: '#9A9A9A' }
   };
+
+  var currentSettings = { fontSize: 20, lineHeight: 1.7, theme: 'paper', zoom: 1 };
+  var minZoom = 0.8;
+  var maxZoom = 3.0;
+  var lastTheme = null;
+  var lastLineHeight = null;
+  var lastFontPx = null;
+  var zoomPostAt = 0;
+  var pendingZoom = null;
+  var zoomPostTimer = null;
 
   function post(msg) {
     try {
@@ -69,46 +79,28 @@
     post({ type: 'relocated', locator: cfi, percent: percent });
   }
 
-  function attachGestures(view) {
-    var doc = (view && view.contents && view.contents.document) || (view && view.document);
-    if (!doc || doc.__appGesturesBound) return;
-    doc.__appGesturesBound = true;
-
-    var startX = 0, startY = 0, startT = 0, tracking = false;
-
-    doc.addEventListener('touchstart', function (e) {
-      if (!e.touches || e.touches.length !== 1) { tracking = false; return; }
-      tracking = true;
-      startX = e.touches[0].clientX;
-      startY = e.touches[0].clientY;
-      startT = Date.now();
-    }, { passive: true });
-
-    doc.addEventListener('touchend', function (e) {
-      if (!tracking) return;
-      tracking = false;
-      var t = e.changedTouches && e.changedTouches[0];
-      if (!t) return;
-      var dx = t.clientX - startX;
-      var dy = t.clientY - startY;
-      var dt = Date.now() - startT;
-      if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.5 && dt < 800) {
-        if (dx < 0) { rendition.next(); } else { rendition.prev(); }
-        return;
-      }
-      if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && dt < 400) {
-        var w = doc.documentElement.clientWidth || window.innerWidth;
-        var x = t.clientX;
-        if (x < w * 0.28) { rendition.prev(); }
-        else if (x > w * 0.72) { rendition.next(); }
-        else { post({ type: 'centerTap' }); }
-      }
-    }, { passive: true });
+  function clampZoom(value) {
+    var z = Number(value);
+    if (!isFinite(z) || z <= 0) z = currentSettings.zoom || 1;
+    z = Math.max(minZoom, Math.min(maxZoom, z));
+    return Math.round(z * 20) / 20;
   }
 
-  function applySettings(s) {
-    if (!rendition || !s) return;
-    var theme = THEMES[s.theme] || THEMES.paper;
+  function effectiveFontPx() {
+    var px = Math.round((currentSettings.fontSize || 20) * (currentSettings.zoom || 1));
+    return Math.max(8, Math.min(160, px));
+  }
+
+  function applyFontSize() {
+    if (!rendition) return;
+    var px = effectiveFontPx();
+    if (px === lastFontPx) return;
+    lastFontPx = px;
+    try { rendition.themes.fontSize(px + 'px'); } catch (e) { /* 忽略排版异常 */ }
+  }
+
+  function applyTheme(themeName) {
+    var theme = THEMES[themeName] || THEMES.paper;
     document.body.style.background = theme.bg;
     var viewer = document.getElementById('viewer');
     if (viewer) viewer.style.background = theme.bg;
@@ -118,11 +110,156 @@
         'p, div, span, li, blockquote': { color: theme.fg + ' !important' }
       });
       rendition.themes.select('app-current');
-      rendition.themes.fontSize((s.fontSize || 20) + 'px');
-      rendition.themes.override('line-height', String(s.lineHeight || 1.7));
     } catch (e) {
       post({ type: 'error', message: String((e && e.message) || e) });
     }
+  }
+
+  function applySettings(s) {
+    if (!rendition || !s) return;
+    currentSettings.fontSize = s.fontSize || 20;
+    currentSettings.lineHeight = s.lineHeight || 1.7;
+    currentSettings.theme = s.theme || 'paper';
+    currentSettings.zoom = clampZoom(s.zoom || 1);
+    if (typeof s.minZoom === 'number' && s.minZoom > 0) minZoom = s.minZoom;
+    if (typeof s.maxZoom === 'number' && s.maxZoom > 0) maxZoom = s.maxZoom;
+
+    if (currentSettings.theme !== lastTheme) {
+      applyTheme(currentSettings.theme);
+      lastTheme = currentSettings.theme;
+    }
+    if (currentSettings.lineHeight !== lastLineHeight) {
+      try { rendition.themes.override('line-height', String(currentSettings.lineHeight)); } catch (e) {}
+      lastLineHeight = currentSettings.lineHeight;
+    }
+    applyFontSize();
+  }
+
+  function flushZoomPost(end) {
+    if (zoomPostTimer) { clearTimeout(zoomPostTimer); zoomPostTimer = null; }
+    if (pendingZoom !== null) {
+      post({ type: 'zoom', zoom: pendingZoom });
+      zoomPostAt = Date.now();
+      pendingZoom = null;
+    }
+    if (end) {
+      post({ type: 'zoomEnd', zoom: currentSettings.zoom || 1 });
+    }
+  }
+
+  function scheduleZoomPost(z) {
+    pendingZoom = z;
+    var elapsed = Date.now() - zoomPostAt;
+    if (elapsed >= 50) {
+      flushZoomPost(false);
+      return;
+    }
+    if (!zoomPostTimer) {
+      zoomPostTimer = setTimeout(function () {
+        zoomPostTimer = null;
+        flushZoomPost(false);
+      }, 50 - elapsed);
+    }
+  }
+
+  function touchDistance(t1, t2) {
+    var dx = t1.clientX - t2.clientX;
+    var dy = t1.clientY - t2.clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  function attachGestures(view) {
+    var doc = (view && view.contents && view.contents.document) || (view && view.document);
+    if (!doc || doc.__appGesturesBound) return;
+    doc.__appGesturesBound = true;
+
+    var startX = 0, startY = 0, startT = 0, tracking = false;
+    var pinching = false, pinchStartDist = 0, pinchStartZoom = 1;
+    var lastSwipeAt = 0, lastPinchAt = 0;
+
+    doc.addEventListener('touchstart', function (e) {
+      if (e.touches && e.touches.length === 2) {
+        pinching = true;
+        tracking = false;
+        pinchStartDist = touchDistance(e.touches[0], e.touches[1]) || 1;
+        pinchStartZoom = currentSettings.zoom || 1;
+        return;
+      }
+      if (!e.touches || e.touches.length !== 1 || pinching) {
+        tracking = false;
+        return;
+      }
+      tracking = true;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      startT = Date.now();
+    }, { passive: true });
+
+    doc.addEventListener('touchmove', function (e) {
+      if (!pinching || !e.touches || e.touches.length < 2) return;
+      if (e.cancelable) e.preventDefault();
+      var d = touchDistance(e.touches[0], e.touches[1]);
+      if (d <= 0) return;
+      var next = clampZoom(pinchStartZoom * d / pinchStartDist);
+      if (Math.abs(next - (currentSettings.zoom || 1)) < 0.01) return;
+      currentSettings.zoom = next;
+      applyFontSize();
+      scheduleZoomPost(next);
+    }, { passive: false });
+
+    function finishTouch(e) {
+      if (!pinching) return false;
+      if (!e.touches || e.touches.length < 2) {
+        pinching = false;
+        lastPinchAt = Date.now();
+        flushZoomPost(true);
+      }
+      tracking = false;
+      return true;
+    }
+
+    doc.addEventListener('touchcancel', function (e) {
+      finishTouch(e);
+    }, { passive: true });
+
+    doc.addEventListener('touchend', function (e) {
+      if (finishTouch(e)) return;
+      if (!tracking) return;
+      tracking = false;
+      var t = e.changedTouches && e.changedTouches[0];
+      if (!t) return;
+      if (e.touches && e.touches.length > 0) return;
+      var dx = t.clientX - startX;
+      var dy = t.clientY - startY;
+      var dt = Date.now() - startT;
+      if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.5 && dt < 800) {
+        lastSwipeAt = Date.now();
+        if (dx < 0) { rendition.next(); } else { rendition.prev(); }
+      }
+    }, { passive: true });
+
+    // 点击（含桌面鼠标与移动端合成 click）：左/右区域翻页，中间区域呼出菜单
+    doc.addEventListener('click', function (e) {
+      if (!rendition) return;
+      var now = Date.now();
+      if (now - lastSwipeAt < 500 || now - lastPinchAt < 500) return;
+      var target = e.target;
+      if (target && typeof target.closest === 'function') {
+        try {
+          if (target.closest('a')) return;
+        } catch (e2) {}
+      }
+      var w = window.innerWidth || doc.documentElement.clientWidth || 0;
+      if (w <= 0) return;
+      var x = typeof e.clientX === 'number' ? e.clientX : 0;
+      if (x < w * 0.28) {
+        rendition.prev();
+      } else if (x > w * 0.72) {
+        rendition.next();
+      } else {
+        post({ type: 'centerTap' });
+      }
+    }, { passive: true });
   }
 
   window.__applySettings = applySettings;
@@ -133,6 +270,69 @@
     } else {
       rendition.display();
     }
+  };
+  window.__goToHref = function (target) {
+    if (!rendition || !book || !target) return;
+    var raw = String(target);
+    var hashIndex = raw.indexOf('#');
+    var path = hashIndex === -1 ? raw : raw.substring(0, hashIndex);
+    var hash = hashIndex === -1 ? '' : raw.substring(hashIndex + 1);
+    var section = null;
+    try {
+      if (book.spine && typeof book.spine.get === 'function') {
+        section = book.spine.get(path);
+      }
+      if (!section && book.spine && book.spine.spineItems) {
+        var items = book.spine.spineItems;
+        var base = path.split('/').pop();
+        var matches = [];
+        for (var i = 0; i < items.length; i++) {
+          var it = items[i];
+          var href = (it && it.href) || '';
+          if (href === path) { matches = [it]; break; }
+          if (href.split('/').pop() === base) matches.push(it);
+        }
+        if (matches.length === 1) section = matches[0];
+      }
+    } catch (e) { /* 忽略查找异常 */ }
+    var displayTarget = section ? section.href : raw;
+    var result = rendition.display(displayTarget);
+    if (!result || !result.then) return;
+    result.then(function () {
+      if (!hash) return;
+      try {
+        var contents = rendition.getContents();
+        if (!contents || typeof contents.forEach !== 'function') return;
+        contents.forEach(function (c) {
+          var doc = c && c.document;
+          if (!doc) return;
+          var el = null;
+          try { el = doc.getElementById(hash); } catch (e2) {}
+          if (!el) {
+            try { el = doc.querySelector('[name="' + hash.replace(/"/g, '\\"') + '"]'); } catch (e3) {}
+          }
+          if (!el) return;
+          var cfi = null;
+          try {
+            if (c && typeof c.cfiFromElement === 'function') cfi = c.cfiFromElement(el);
+          } catch (e4) {}
+          if (!cfi) {
+            try {
+              if (c.section && typeof c.section.cfiFromElement === 'function') {
+                cfi = c.section.cfiFromElement(el);
+              }
+            } catch (e5) {}
+          }
+          if (cfi) {
+            try { rendition.display(cfi); } catch (e6) {}
+          } else if (el.scrollIntoView) {
+            try { el.scrollIntoView(); } catch (e7) {}
+          }
+        });
+      } catch (e8) { /* 忽略锚点定位异常 */ }
+    }).catch(function () {
+      try { rendition.display(); } catch (e9) {}
+    });
   };
   window.__next = function () { if (rendition) rendition.next(); };
   window.__prev = function () { if (rendition) rendition.prev(); };

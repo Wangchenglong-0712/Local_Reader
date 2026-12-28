@@ -6,14 +6,27 @@ void main() {
   int nextCount = 0;
   int prevCount = 0;
   int centerCount = 0;
+  int zoomEndCount = 0;
+  List<double> zoomPreviews = [];
 
   setUp(() {
     nextCount = 0;
     prevCount = 0;
     centerCount = 0;
+    zoomEndCount = 0;
+    zoomPreviews = [];
   });
 
-  Widget buildSubject({bool hasNext = true, bool hasPrev = true}) {
+  Widget buildSubject({
+    bool hasNext = true,
+    bool hasPrev = true,
+    bool enableDragTurn = true,
+    double zoom = 1.0,
+    double maxZoom = 2.0,
+    ValueChanged<double>? onZoomPreview,
+    VoidCallback? onZoomEnd,
+    ValueChanged<Offset>? onPanUpdate,
+  }) {
     return MaterialApp(
       home: PageCurlView(
         page: const ColoredBox(
@@ -36,6 +49,13 @@ void main() {
         onTurnPrevious: () => prevCount++,
         onCenterTap: () => centerCount++,
         background: const Color(0xFFFFFFFF),
+        zoom: zoom,
+        minZoom: 0.8,
+        maxZoom: maxZoom,
+        onZoomPreview: onZoomPreview,
+        onZoomEnd: onZoomEnd,
+        enableDragTurn: enableDragTurn,
+        onPanUpdate: onPanUpdate,
       ),
     );
   }
@@ -131,5 +151,65 @@ void main() {
     await gesture.up();
     await tester.pumpAndSettle();
     expect(prevCount, 1);
+  });
+
+  testWidgets('点击翻页提交延迟低于 300ms', (tester) async {
+    await tester.pumpWidget(buildSubject());
+    final curl = tester.widget<PageCurlView>(find.byType(PageCurlView));
+    expect(curl.animationDuration.inMilliseconds, lessThan(300));
+
+    await tester.tapAt(const Offset(740, 300));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(nextCount, 1);
+  });
+
+  testWidgets('双指捏合连续回调缩放并在结束时提交', (tester) async {
+    await tester.pumpWidget(
+      buildSubject(
+        onZoomPreview: zoomPreviews.add,
+        onZoomEnd: () => zoomEndCount++,
+      ),
+    );
+
+    final first = await tester.startGesture(const Offset(300, 300));
+    final second = await tester.startGesture(const Offset(450, 300));
+    await tester.pump();
+
+    // 初始两指间距 150，拉开到 225 -> 1.5 倍
+    await first.moveTo(const Offset(225, 300));
+    await tester.pump();
+    expect(zoomPreviews, isNotEmpty);
+    expect(zoomPreviews.last, closeTo(1.5, 0.001));
+
+    // 继续拉开到 375 -> 2.5 倍，被 maxZoom=2.0 限制
+    await second.moveTo(const Offset(600, 300));
+    await tester.pump();
+    expect(zoomPreviews.last, 2.0);
+
+    await first.up();
+    await tester.pump();
+    expect(zoomEndCount, 1);
+    await second.up();
+    await tester.pump();
+
+    // 捏合过程不会误触发点击翻页或菜单
+    expect(nextCount, 0);
+    expect(centerCount, 0);
+  });
+
+  testWidgets('关闭卷页拖动时把拖动转为平移回调', (tester) async {
+    final panDeltas = <Offset>[];
+    await tester.pumpWidget(
+      buildSubject(enableDragTurn: false, onPanUpdate: panDeltas.add),
+    );
+
+    await tester.dragFrom(const Offset(400, 300), const Offset(-80, 0));
+    await tester.pumpAndSettle();
+
+    expect(panDeltas, isNotEmpty);
+    final totalDx = panDeltas.fold<double>(0, (sum, delta) => sum + delta.dx);
+    expect(totalDx, lessThan(0));
+    expect(nextCount, 0);
   });
 }

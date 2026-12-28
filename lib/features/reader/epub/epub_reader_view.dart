@@ -15,6 +15,8 @@ class EpubReaderView extends StatefulWidget {
     this.initialLocator,
     required this.onLocatorChanged,
     required this.onCenterTap,
+    this.onZoomPreview,
+    this.onZoomEnd,
   });
 
   final String filePath;
@@ -22,6 +24,8 @@ class EpubReaderView extends StatefulWidget {
   final String? initialLocator;
   final void Function(String locator, double? percent) onLocatorChanged;
   final VoidCallback onCenterTap;
+  final ValueChanged<double>? onZoomPreview;
+  final VoidCallback? onZoomEnd;
 
   @override
   EpubReaderViewState createState() => EpubReaderViewState();
@@ -45,6 +49,7 @@ class EpubReaderViewState extends State<EpubReaderView> {
       _server = server;
       final controller = WebViewController()
         ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..enableZoom(false)
         ..setBackgroundColor(widget.settings.themeId.palette.background)
         ..addJavaScriptChannel('EpubBridge', onMessageReceived: _onJsMessage)
         ..setNavigationDelegate(
@@ -91,6 +96,13 @@ class EpubReaderViewState extends State<EpubReaderView> {
         }
       case 'centerTap':
         widget.onCenterTap();
+      case 'zoom':
+        final raw = (data['zoom'] as num?)?.toDouble();
+        if (raw != null) {
+          widget.onZoomPreview?.call(ReaderSettings.normalizeZoom(raw));
+        }
+      case 'zoomEnd':
+        widget.onZoomEnd?.call();
       case 'error':
         if (mounted) {
           setState(() => _error = 'EPUB 解析失败：${data['message']}');
@@ -105,6 +117,9 @@ class EpubReaderViewState extends State<EpubReaderView> {
       'fontSize': widget.settings.fontSize,
       'lineHeight': widget.settings.lineHeight,
       'theme': widget.settings.themeId.name,
+      'zoom': widget.settings.zoom,
+      'minZoom': ReaderSettings.minZoom,
+      'maxZoom': ReaderSettings.maxZoom,
     };
     controller.runJavaScript('window.__applySettings(${jsonEncode(payload)});');
   }
@@ -113,6 +128,13 @@ class EpubReaderViewState extends State<EpubReaderView> {
     final controller = _controller;
     if (controller == null || !_ready) return;
     controller.runJavaScript('window.__goTo(${jsonEncode(locator)});');
+  }
+
+  /// 按目录中的章节路径跳转（相对 OPF 目录，可带 #anchor）
+  void jumpToHref(String href) {
+    final controller = _controller;
+    if (controller == null || !_ready) return;
+    controller.runJavaScript('window.__goToHref(${jsonEncode(href)});');
   }
 
   @override

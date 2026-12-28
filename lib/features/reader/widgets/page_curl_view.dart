@@ -24,7 +24,15 @@ class PageCurlView extends StatefulWidget {
     required this.onTurnPrevious,
     required this.onCenterTap,
     required this.background,
-    this.animationDuration = const Duration(milliseconds: 360),
+    this.animationDuration = const Duration(milliseconds: 240),
+    this.zoom = 1.0,
+    this.minZoom = 0.8,
+    this.maxZoom = 3.0,
+    this.onZoomPreview,
+    this.onZoomEnd,
+    this.enableDragTurn = true,
+    this.onPanUpdate,
+    this.onPanEnd,
   });
 
   final Widget page;
@@ -35,6 +43,22 @@ class PageCurlView extends StatefulWidget {
   final VoidCallback onCenterTap;
   final Color background;
   final Duration animationDuration;
+
+  /// 当前缩放比例，双指捏合时以此为基准计算缩放
+  final double zoom;
+  final double minZoom;
+  final double maxZoom;
+
+  /// 捏合过程中连续回调（高频，建议外层只更新内存状态）
+  final ValueChanged<double>? onZoomPreview;
+
+  /// 捏合结束回调（外层在此持久化缩放值）
+  final VoidCallback? onZoomEnd;
+
+  /// 为 false 时关闭单指拖动卷页，改为把拖动交给 [onPanUpdate]（如 PDF 放大后平移）
+  final bool enableDragTurn;
+  final ValueChanged<Offset>? onPanUpdate;
+  final VoidCallback? onPanEnd;
 
   @override
   PageCurlViewState createState() => PageCurlViewState();
@@ -62,6 +86,15 @@ class PageCurlViewState extends State<PageCurlView>
   ui.Image? _sheetImage;
   int _captureToken = 0;
   final GlobalKey _sheetKey = GlobalKey();
+
+  final Map<int, Offset> _pointers = {};
+  bool _pinching = false;
+  double _pinchStartDistance = 0;
+  double _pinchStartZoom = 1;
+  double _lastPreviewZoom = 0;
+  bool _suppressTap = false;
+
+  bool get _zoomEnabled => widget.onZoomPreview != null || widget.onZoomEnd != null;
 
   @override
   void initState() {
@@ -178,7 +211,7 @@ class PageCurlViewState extends State<PageCurlView>
   }
 
   void _handleTapUp(TapUpDetails details) {
-    if (_direction != null) return;
+    if (_direction != null || _pinching || _suppressTap) return;
     final width = _size.width;
     if (width <= 0) return;
     final x = details.localPosition.dx;
@@ -191,15 +224,75 @@ class PageCurlViewState extends State<PageCurlView>
     }
   }
 
+  void _onPointerDown(PointerDownEvent event) {
+    if (!_zoomEnabled) return;
+    if (_pointers.isEmpty) _suppressTap = false;
+    _pointers[event.pointer] = event.localPosition;
+    if (_pointers.length == 2) {
+      _suppressTap = true;
+      _beginPinch();
+    }
+  }
+
+  void _onPointerMove(PointerMoveEvent event) {
+    if (!_zoomEnabled || !_pointers.containsKey(event.pointer)) return;
+    _pointers[event.pointer] = event.localPosition;
+    if (!_pinching || _pointers.length < 2) return;
+    final points = _pointers.values.toList(growable: false);
+    final distance = (points[0] - points[1]).distance;
+    if (distance <= 0 || _pinchStartDistance <= 0) return;
+    final raw = _pinchStartZoom * distance / _pinchStartDistance;
+    final clamped = raw.clamp(widget.minZoom, widget.maxZoom).toDouble();
+    final stepped = ((clamped * 20).round() / 20)
+        .clamp(widget.minZoom, widget.maxZoom)
+        .toDouble();
+    if (stepped != _lastPreviewZoom) {
+      _lastPreviewZoom = stepped;
+      widget.onZoomPreview?.call(stepped);
+    }
+  }
+
+  void _onPointerUp(PointerEvent event) {
+    if (!_zoomEnabled) return;
+    _pointers.remove(event.pointer);
+    if (_pinching && _pointers.length < 2) {
+      _pinching = false;
+      _lastPreviewZoom = 0;
+      widget.onZoomEnd?.call();
+    }
+    if (_pointers.isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _pointers.isEmpty) _suppressTap = false;
+      });
+    }
+  }
+
+  void _beginPinch() {
+    final points = _pointers.values.toList(growable: false);
+    _pinching = true;
+    _pinchStartDistance = (points[0] - points[1]).distance;
+    if (_pinchStartDistance < 1) _pinchStartDistance = 1;
+    _pinchStartZoom = widget.zoom;
+    _lastPreviewZoom = widget.zoom;
+    // 捏合优先：取消正在跟随拖动的卷页，让页面回到静止状态
+    if (_dragging) {
+      _dragging = false;
+    }
+    final dir = _direction;
+    if (dir != null) {
+      _animateTo(dir == _CurlDirection.next ? 0.0 : 1.0, commit: false);
+    }
+  }
+
   void _onDragStart(DragStartDetails details) {
-    if (_direction != null) return;
+    if (_direction != null || _pinching) return;
     _dragging = true;
     _dragResolved = false;
     _dragStartX = details.localPosition.dx;
   }
 
   void _onDragUpdate(DragUpdateDetails details) {
-    if (!_dragging) return;
+    if (!_dragging || _pinching) return;
     final width = _size.width;
     if (width <= 0) return;
     final totalDx = details.localPosition.dx - _dragStartX;
@@ -285,14 +378,29 @@ class PageCurlViewState extends State<PageCurlView>
             ],
           );
         }
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapUp: _handleTapUp,
-          onHorizontalDragStart: _onDragStart,
-          onHorizontalDragUpdate: _onDragUpdate,
-          onHorizontalDragEnd: _onDragEnd,
-          onHorizontalDragCancel: _onDragCancel,
-          child: content,
+        final dragTurn = widget.enableDragTurn;
+        final panEnabled = !dragTurn && widget.onPanUpdate != null;
+        return Listener(
+          onPointerDown: _onPointerDown,
+          onPointerMove: _onPointerMove,
+          onPointerUp: _onPointerUp,
+          onPointerCancel: _onPointerUp,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: _handleTapUp,
+            onHorizontalDragStart: dragTurn ? _onDragStart : null,
+            onHorizontalDragUpdate: dragTurn ? _onDragUpdate : null,
+            onHorizontalDragEnd: dragTurn ? _onDragEnd : null,
+            onHorizontalDragCancel: dragTurn ? _onDragCancel : null,
+            onPanUpdate: panEnabled
+                ? (details) {
+                    if (!_pinching) widget.onPanUpdate!(details.delta);
+                  }
+                : null,
+            onPanEnd: panEnabled ? (_) => widget.onPanEnd?.call() : null,
+            onPanCancel: panEnabled ? () => widget.onPanEnd?.call() : null,
+            child: content,
+          ),
         );
       },
     );

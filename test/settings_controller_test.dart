@@ -57,4 +57,31 @@ void main() {
     final controller = await SettingsController.load(repository);
     expect(controller.settings, const ReaderSettings());
   });
+
+  test('缩放比例持久化并限制在合法范围内', () async {
+    final controller = await SettingsController.load(repository);
+    await controller.update(controller.settings.copyWith(zoom: 1.5));
+    final reloaded = await SettingsController.load(repository);
+    expect(reloaded.settings.zoom, 1.5);
+
+    expect(ReaderSettings.fromJson({'zoom': 99}).zoom, ReaderSettings.maxZoom);
+    expect(ReaderSettings.fromJson({'zoom': 0.1}).zoom, ReaderSettings.minZoom);
+    expect(ReaderSettings.normalizeZoom(1.234), 1.25);
+  });
+
+  test('预览缩放不立即落库，commit 后持久化', () async {
+    final controller = await SettingsController.load(repository);
+    var notified = 0;
+    controller.addListener(() => notified++);
+
+    controller.preview(controller.settings.copyWith(zoom: 1.4));
+    expect(notified, 1);
+    expect(controller.settings.zoom, 1.4);
+    final before = await repository.getSetting(SettingsController.storageKey);
+    expect(before, isNull);
+
+    await controller.commit();
+    final raw = await repository.getSetting(SettingsController.storageKey);
+    expect(raw, contains('"zoom":1.4'));
+  });
 }

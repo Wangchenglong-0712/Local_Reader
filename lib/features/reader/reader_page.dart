@@ -12,9 +12,12 @@ import '../../data/models/reading_progress.dart';
 import '../../state/settings_controller.dart';
 import 'epub/epub_reader_view.dart';
 import 'pdf/pdf_reader_view.dart';
+import 'toc/book_toc_service.dart';
+import 'toc/toc_models.dart';
 import 'txt/txt_reader_view.dart';
 import 'widgets/bookmarks_sheet.dart';
 import 'widgets/reader_settings_sheet.dart';
+import 'widgets/toc_sheet.dart';
 
 class ReaderPage extends StatefulWidget {
   const ReaderPage({super.key, required this.book});
@@ -37,6 +40,7 @@ class _ReaderPageState extends State<ReaderPage> {
   bool _overlayVisible = false;
   Timer? _saveTimer;
   int? _pdfPageCount;
+  final ValueNotifier<BookToc?> _tocNotifier = ValueNotifier<BookToc?>(null);
 
   final GlobalKey<TxtReaderViewState> _txtKey = GlobalKey<TxtReaderViewState>();
   final GlobalKey<EpubReaderViewState> _epubKey = GlobalKey<EpubReaderViewState>();
@@ -64,6 +68,7 @@ class _ReaderPageState extends State<ReaderPage> {
       if (!await file.exists()) {
         throw StateError('书籍文件已丢失');
       }
+      unawaited(_loadToc());
       final progress = await _repository.getProgress(bookId);
       final bookmarks = await _repository.listBookmarks(bookId);
       await _repository.touchOpened(bookId, DateTime.now().millisecondsSinceEpoch);
@@ -93,10 +98,21 @@ class _ReaderPageState extends State<ReaderPage> {
     }
   }
 
+  Future<void> _loadToc() async {
+    final book = widget.book;
+    try {
+      final toc = await BookTocService.load(book.format, _repository.fileOf(book).path);
+      _tocNotifier.value = toc;
+    } catch (e) {
+      _tocNotifier.value = BookToc(error: '目录解析失败：$e');
+    }
+  }
+
   @override
   void dispose() {
     _saveTimer?.cancel();
     _saveProgressNow();
+    _tocNotifier.dispose();
     super.dispose();
   }
 
@@ -232,6 +248,66 @@ class _ReaderPageState extends State<ReaderPage> {
     );
   }
 
+  Future<void> _showToc() async {
+    final selected = await showModalBottomSheet<TocEntry>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (_) => ValueListenableBuilder<BookToc?>(
+        valueListenable: _tocNotifier,
+        builder: (context, toc, _) => TocSheet(
+          loading: toc == null,
+          toc: toc,
+          error: toc?.error,
+        ),
+      ),
+    );
+    if (selected != null) _jumpToTocEntry(selected);
+  }
+
+  void _jumpToTocEntry(TocEntry entry) {
+    switch (widget.book.format) {
+      case BookFormat.txt:
+        final locator = entry.locator;
+        if (locator != null) _txtKey.currentState?.jumpTo(locator);
+      case BookFormat.pdf:
+        final locator = entry.locator;
+        if (locator != null) _pdfKey.currentState?.jumpTo(locator);
+      case BookFormat.epub:
+        final href = entry.href;
+        if (href != null) _epubKey.currentState?.jumpToHref(href);
+    }
+  }
+
+  void _zoomBy(double delta) {
+    if (!mounted) return;
+    final controller = context.read<SettingsController>();
+    final settings = controller.settings;
+    final next = ReaderSettings.normalizeZoom(settings.zoom + delta);
+    if (next == settings.zoom) return;
+    controller.update(settings.copyWith(zoom: next));
+  }
+
+  void _resetZoom() {
+    if (!mounted) return;
+    final controller = context.read<SettingsController>();
+    final settings = controller.settings;
+    if (settings.zoom == 1.0) return;
+    controller.update(settings.copyWith(zoom: 1.0));
+  }
+
+  void _onZoomPreview(double zoom) {
+    if (!mounted) return;
+    final controller = context.read<SettingsController>();
+    final normalized = ReaderSettings.normalizeZoom(zoom);
+    if (normalized == controller.settings.zoom) return;
+    controller.preview(controller.settings.copyWith(zoom: normalized));
+  }
+
+  void _onZoomEnd() {
+    if (!mounted) return;
+    context.read<SettingsController>().commit();
+  }
+
   void _toggleOverlay() {
     setState(() => _overlayVisible = !_overlayVisible);
   }
@@ -307,7 +383,7 @@ class _ReaderPageState extends State<ReaderPage> {
             left: 0,
             right: 0,
             bottom: 0,
-            child: _overlay(_bottomBar(palette)),
+            child: _overlay(_bottomBar(palette, settings)),
           ),
         ],
       ),
@@ -326,6 +402,8 @@ class _ReaderPageState extends State<ReaderPage> {
           initialLocator: _locator.isEmpty ? '0' : _locator,
           onLocatorChanged: _onLocatorChanged,
           onCenterTap: _toggleOverlay,
+          onZoomPreview: _onZoomPreview,
+          onZoomEnd: _onZoomEnd,
         );
       case BookFormat.epub:
         return EpubReaderView(
@@ -335,6 +413,8 @@ class _ReaderPageState extends State<ReaderPage> {
           initialLocator: _locator,
           onLocatorChanged: _onLocatorChanged,
           onCenterTap: _toggleOverlay,
+          onZoomPreview: _onZoomPreview,
+          onZoomEnd: _onZoomEnd,
         );
       case BookFormat.pdf:
         return PdfReaderView(
@@ -345,6 +425,8 @@ class _ReaderPageState extends State<ReaderPage> {
           onLocatorChanged: _onLocatorChanged,
           onPageCount: _onPdfPageCount,
           onCenterTap: _toggleOverlay,
+          onZoomPreview: _onZoomPreview,
+          onZoomEnd: _onZoomEnd,
         );
     }
   }
@@ -387,7 +469,13 @@ class _ReaderPageState extends State<ReaderPage> {
                   ),
                 ),
               ),
-              const SizedBox(width: 12),
+              Padding(
+                padding: const EdgeInsets.only(left: 12, right: 16),
+                child: Text(
+                  _progressLabel(),
+                  style: TextStyle(fontSize: 12, color: palette.secondary),
+                ),
+              ),
             ],
           ),
         ),
@@ -395,7 +483,25 @@ class _ReaderPageState extends State<ReaderPage> {
     );
   }
 
-  Widget _bottomBar(ReadingPalette palette) {
+  Widget _barIconButton({
+    required Key key,
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onPressed,
+    required Color color,
+  }) {
+    return IconButton(
+      key: key,
+      tooltip: tooltip,
+      icon: Icon(icon, size: 21, color: color),
+      padding: EdgeInsets.zero,
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints.tightFor(width: 38, height: 40),
+      onPressed: onPressed,
+    );
+  }
+
+  Widget _bottomBar(ReadingPalette palette, ReaderSettings settings) {
     final canCustomize = widget.book.format != BookFormat.pdf;
     return Container(
       color: palette.background.withValues(alpha: 0.96),
@@ -405,42 +511,114 @@ class _ReaderPageState extends State<ReaderPage> {
           height: 52,
           child: Row(
             children: [
-              const SizedBox(width: 16),
-              Expanded(
-                child: Text(
-                  _progressLabel(),
-                  style: TextStyle(fontSize: 13, color: palette.secondary),
-                ),
+              const SizedBox(width: 8),
+              _ZoomControls(
+                zoom: settings.zoom,
+                palette: palette,
+                onZoomOut: () => _zoomBy(-ReaderSettings.zoomStep),
+                onZoomIn: () => _zoomBy(ReaderSettings.zoomStep),
+                onReset: _resetZoom,
               ),
-              IconButton(
+              const Spacer(),
+              _barIconButton(
+                key: const Key('reader-toc-button'),
+                tooltip: '目录',
+                icon: Icons.toc,
+                onPressed: _showToc,
+                color: palette.foreground,
+              ),
+              _barIconButton(
                 key: const Key('reader-bookmark-toggle'),
                 tooltip: _hasBookmarkAtCurrent ? '移除书签' : '添加书签',
-                icon: Icon(
-                  _hasBookmarkAtCurrent ? Icons.bookmark : Icons.bookmark_border,
-                  color: palette.foreground,
-                ),
+                icon: _hasBookmarkAtCurrent ? Icons.bookmark : Icons.bookmark_border,
                 onPressed: _toggleBookmark,
+                color: palette.foreground,
               ),
-              IconButton(
+              _barIconButton(
                 key: const Key('reader-bookmarks-button'),
                 tooltip: '书签列表',
-                icon: Icon(Icons.bookmarks_outlined, color: palette.foreground),
+                icon: Icons.bookmarks_outlined,
                 onPressed: _showBookmarks,
+                color: palette.foreground,
               ),
               if (canCustomize)
-                IconButton(
+                _barIconButton(
                   key: const Key('reader-settings-button'),
                   tooltip: '阅读设置',
-                  icon: Icon(Icons.text_fields, color: palette.foreground),
+                  icon: Icons.text_fields,
                   onPressed: _showSettings,
-                )
-              else
-                const SizedBox(width: 48),
+                  color: palette.foreground,
+                ),
               const SizedBox(width: 4),
             ],
           ),
         ),
       ),
+    );
+  }
+}
+
+class _ZoomControls extends StatelessWidget {
+  const _ZoomControls({
+    required this.zoom,
+    required this.palette,
+    required this.onZoomOut,
+    required this.onZoomIn,
+    required this.onReset,
+  });
+
+  final double zoom;
+  final ReadingPalette palette;
+  final VoidCallback onZoomOut;
+  final VoidCallback onZoomIn;
+  final VoidCallback onReset;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          key: const Key('reader-zoom-out'),
+          tooltip: '缩小',
+          icon: Icon(Icons.remove, size: 20, color: palette.foreground),
+          padding: EdgeInsets.zero,
+          visualDensity: VisualDensity.compact,
+          constraints: const BoxConstraints.tightFor(width: 34, height: 40),
+          onPressed: zoom > ReaderSettings.minZoom ? onZoomOut : null,
+        ),
+        Tooltip(
+          message: '重置为 100%',
+          child: InkWell(
+            key: const Key('reader-zoom-reset'),
+            borderRadius: BorderRadius.circular(6),
+            onTap: onReset,
+            child: SizedBox(
+              width: 46,
+              height: 36,
+              child: Center(
+                child: Text(
+                  '${(zoom * 100).round()}%',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: palette.foreground,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        IconButton(
+          key: const Key('reader-zoom-in'),
+          tooltip: '放大',
+          icon: Icon(Icons.add, size: 20, color: palette.foreground),
+          padding: EdgeInsets.zero,
+          visualDensity: VisualDensity.compact,
+          constraints: const BoxConstraints.tightFor(width: 34, height: 40),
+          onPressed: zoom < ReaderSettings.maxZoom ? onZoomIn : null,
+        ),
+      ],
     );
   }
 }

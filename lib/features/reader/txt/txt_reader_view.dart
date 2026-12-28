@@ -18,6 +18,8 @@ class TxtReaderView extends StatefulWidget {
     this.initialLocator,
     required this.onLocatorChanged,
     required this.onCenterTap,
+    this.onZoomPreview,
+    this.onZoomEnd,
   });
 
   final String filePath;
@@ -25,6 +27,8 @@ class TxtReaderView extends StatefulWidget {
   final String? initialLocator;
   final void Function(String locator, double? percent) onLocatorChanged;
   final VoidCallback onCenterTap;
+  final ValueChanged<double>? onZoomPreview;
+  final VoidCallback? onZoomEnd;
 
   @override
   TxtReaderViewState createState() => TxtReaderViewState();
@@ -44,6 +48,12 @@ class TxtReaderViewState extends State<TxtReaderView> {
 
   TxtPaginator? _paginator;
   String? _layoutSignature;
+
+  /// 缩放后的实际字号：缩放比例变化会触发按新字号重新分页
+  double get _effectiveFontSize {
+    final scaled = widget.settings.fontSize * widget.settings.zoom;
+    return scaled.clamp(8.0, 120.0).toDouble();
+  }
 
   @override
   void initState() {
@@ -100,8 +110,9 @@ class TxtReaderViewState extends State<TxtReaderView> {
     ReadingPalette palette,
     TextScaler scaler,
   ) {
+    final effectiveFontSize = _effectiveFontSize;
     final style = TextStyle(
-      fontSize: widget.settings.fontSize,
+      fontSize: effectiveFontSize,
       height: widget.settings.lineHeight,
       color: palette.foreground,
     );
@@ -109,7 +120,7 @@ class TxtReaderViewState extends State<TxtReaderView> {
       widget.filePath,
       pageSize.width.toStringAsFixed(2),
       pageSize.height.toStringAsFixed(2),
-      widget.settings.fontSize,
+      effectiveFontSize.toStringAsFixed(3),
       widget.settings.lineHeight,
       scaler.scale(10),
     ].join('|');
@@ -249,7 +260,7 @@ class TxtReaderViewState extends State<TxtReaderView> {
             }
             final step = spread ? 2 : 1;
             final style = TextStyle(
-              fontSize: widget.settings.fontSize,
+              fontSize: _effectiveFontSize,
               height: widget.settings.lineHeight,
               color: palette.foreground,
             );
@@ -289,6 +300,11 @@ class TxtReaderViewState extends State<TxtReaderView> {
               onTurnPrevious: () => _goToPage(_pageIndex - step),
               onCenterTap: widget.onCenterTap,
               background: palette.background,
+              zoom: widget.settings.zoom,
+              minZoom: ReaderSettings.minZoom,
+              maxZoom: ReaderSettings.maxZoom,
+              onZoomPreview: widget.onZoomPreview,
+              onZoomEnd: widget.onZoomEnd,
             );
           },
         ),

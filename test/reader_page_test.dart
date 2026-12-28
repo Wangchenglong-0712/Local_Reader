@@ -44,17 +44,22 @@ void main() {
     return List.generate(200, (i) => '第${i + 1}行 本地电子阅读器的分页测试文本内容。').join('\n');
   }
 
-  Future<Book> seedTxtBook(WidgetTester tester, {String? locator, double? percent}) async {
-    final text = buildLongText();
+  Future<Book> seedTxtBook(
+    WidgetTester tester, {
+    String? locator,
+    double? percent,
+    String? text,
+  }) async {
+    final content = text ?? buildLongText();
     late Book book;
     await tester.runAsync(() async {
-      await File(p.join(booksDir.path, '测试小说.txt')).writeAsString(text);
+      await File(p.join(booksDir.path, '测试小说.txt')).writeAsString(content);
       book = await repository.addBook(
         Book(
           title: '测试小说',
           format: BookFormat.txt,
           fileName: '测试小说.txt',
-          fileSize: text.length,
+          fileSize: content.length,
           addedAt: 1000,
         ),
       );
@@ -113,11 +118,12 @@ void main() {
   }
 
   /// 当前渲染树中所有正文页文本（双页模式或翻页动画中可能多于一段）
-  List<String> visiblePageTexts(WidgetTester tester) {
+  List<String> visiblePageTexts(WidgetTester tester, {String? marker}) {
+    final needle = marker ?? '分页测试文本';
     return tester
         .widgetList<RichText>(find.byType(RichText))
         .map((rich) => rich.text.toPlainText())
-        .where((plain) => plain.contains('分页测试文本'))
+        .where((plain) => plain.contains(needle))
         .toList();
   }
 
@@ -352,6 +358,119 @@ void main() {
     final after = visiblePageTexts(tester);
     expect(after.length, 2);
     expect(after[0], isNot(equals(initial[0])));
+
+    await tester.pump(const Duration(milliseconds: 700));
+    await settleAsync(tester, rounds: 3);
+  });
+
+  testWidgets('打开 TXT 自动解析目录并可点击章节跳转', (tester) async {
+    final buffer = StringBuffer();
+    buffer.writeln('第一章 开端');
+    for (var i = 0; i < 80; i++) {
+      buffer.writeln('第一章的内容行 $i，用来填充足够的页面。');
+    }
+    buffer.writeln('第二章 转折');
+    for (var i = 0; i < 80; i++) {
+      buffer.writeln('第二章的内容行 $i，继续填充页面内容。');
+    }
+    buffer.writeln('第三章 结局');
+    for (var i = 0; i < 40; i++) {
+      buffer.writeln('第三章的内容行 $i，走向故事终点。');
+    }
+    final book = await seedTxtBook(tester, text: buffer.toString());
+    await openReader(tester, book);
+
+    // 目录在打开阅读器后自动后台解析
+    await settleAsync(tester, rounds: 6);
+    await tester.pumpAndSettle();
+
+    await tester.tapAt(const Offset(400, 300));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader-toc-button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('目录'), findsOneWidget);
+    expect(find.text('第一章 开端'), findsOneWidget);
+    expect(find.text('第二章 转折'), findsOneWidget);
+    expect(find.text('第三章 结局'), findsOneWidget);
+
+    // 点击第二章条目跳转
+    await tester.tap(find.byKey(const Key('toc-entry-1')));
+    await tester.pumpAndSettle();
+    final afterJump = visiblePageTexts(tester, marker: '章').join('\n');
+    expect(afterJump, contains('第二章 转折'));
+
+    await tester.pump(const Duration(milliseconds: 700));
+    await settleAsync(tester, rounds: 3);
+  });
+
+  testWidgets('工具栏缩放后翻页保持缩放比例与排版，重置后恢复原布局', (tester) async {
+    final book = await seedTxtBook(tester);
+    await openReader(tester, book);
+
+    await tester.tapAt(const Offset(400, 300));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader-zoom-in')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader-zoom-in')));
+    await tester.pumpAndSettle();
+
+    expect(settingsController.settings.zoom, closeTo(1.2, 0.001));
+    expect(find.text('120%'), findsOneWidget);
+
+    // 字号 20 * 缩放 1.2 = 24
+    final zoomedPaginator = TxtPaginator(
+      text: buildLongText(),
+      textStyle: const TextStyle(fontSize: 24, height: 1.7),
+      maxWidth: 360,
+      maxHeight: 552,
+    );
+    final expected = <String>[];
+    for (var i = 0; i < 4; i++) {
+      final page = zoomedPaginator.pageAt(i);
+      expect(page, isNotNull);
+      expected.add(zoomedPaginator.pageDisplayText(page!));
+    }
+    final afterZoom = visiblePageTexts(tester);
+    expect(afterZoom.length, 2);
+    expect(afterZoom[0], expected[0]);
+    expect(afterZoom[1], expected[1]);
+
+    // 翻页后缩放比例、页面尺寸与排版保持一致
+    await tester.tapAt(const Offset(740, 300));
+    await tester.pumpAndSettle();
+    expect(settingsController.settings.zoom, closeTo(1.2, 0.001));
+    final afterTurn = visiblePageTexts(tester);
+    expect(afterTurn.length, 2);
+    expect(afterTurn[0], expected[2]);
+    expect(afterTurn[1], expected[3]);
+
+    // 缩放值已持久化
+    await tester.pump(const Duration(milliseconds: 700));
+    await settleAsync(tester, rounds: 4);
+    final persisted = await tester.runAsync(
+      () => repository.getSetting(SettingsController.storageKey),
+    );
+    expect(persisted, contains('"zoom":1.2'));
+
+    // 重置到 100% 后按新字号重新分页，但锚定在当前位置文本
+    await tester.tap(find.byKey(const Key('reader-zoom-reset')));
+    await tester.pumpAndSettle();
+    expect(settingsController.settings.zoom, 1.0);
+    expect(find.text('100%'), findsOneWidget);
+
+    final normalPaginator = TxtPaginator(
+      text: buildLongText(),
+      textStyle: const TextStyle(fontSize: 20, height: 1.7),
+      maxWidth: 360,
+      maxHeight: 552,
+    );
+    final anchorOffset = zoomedPaginator.pageAt(2)!.start;
+    final anchorIndex = normalPaginator.pageIndexOfOffset(anchorOffset);
+    expect(
+      visiblePageTexts(tester).first,
+      normalPaginator.pageDisplayText(normalPaginator.pageAt(anchorIndex)!),
+    );
 
     await tester.pump(const Duration(milliseconds: 700));
     await settleAsync(tester, rounds: 3);
