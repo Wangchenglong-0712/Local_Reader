@@ -6,6 +6,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../../core/reading_theme.dart';
 import '../../../core/text_decode.dart';
 import '../../../data/models/reader_settings.dart';
+import '../reader_layout.dart';
+import '../widgets/page_curl_view.dart';
 import 'txt_paginator.dart';
 
 class TxtReaderView extends StatefulWidget {
@@ -31,6 +33,7 @@ class TxtReaderView extends StatefulWidget {
 class TxtReaderViewState extends State<TxtReaderView> {
   static const double _horizontalPadding = 24;
   static const double _verticalPadding = 24;
+  static const double _spreadGap = 32;
 
   String? _text;
   String? _error;
@@ -140,18 +143,63 @@ class TxtReaderViewState extends State<TxtReaderView> {
     widget.onLocatorChanged('${page.start}', percent.clamp(0.0, 1.0));
   }
 
-  void _nextPage() => _goToPage(_pageIndex + 1);
-
-  void _prevPage() => _goToPage(_pageIndex - 1);
-
-  void _handleTap(Size size, Offset position) {
-    if (position.dx < size.width * 0.3) {
-      _prevPage();
-    } else if (position.dx > size.width * 0.7) {
-      _nextPage();
-    } else {
-      widget.onCenterTap();
+  Widget _buildColumn(
+    TxtPaginator paginator,
+    int index,
+    Size pageSize,
+    TextStyle style,
+    TextScaler scaler,
+  ) {
+    final page = paginator.pageAt(index);
+    if (page == null) {
+      return SizedBox(width: pageSize.width, height: pageSize.height);
     }
+    return SizedBox(
+      width: pageSize.width,
+      height: pageSize.height,
+      child: RichText(
+        text: TextSpan(text: paginator.pageDisplayText(page), style: style),
+        textScaler: scaler,
+        softWrap: true,
+        overflow: TextOverflow.clip,
+      ),
+    );
+  }
+
+  Widget _buildSheet({
+    required TxtPaginator paginator,
+    required int index,
+    required bool spread,
+    required Size pageSize,
+    required TextStyle style,
+    required TextScaler scaler,
+  }) {
+    if (!spread) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: _horizontalPadding,
+          vertical: _verticalPadding,
+        ),
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: _buildColumn(paginator, index, pageSize, style, scaler),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: _horizontalPadding,
+        vertical: _verticalPadding,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _buildColumn(paginator, index, pageSize, style, scaler),
+          const SizedBox(width: _spreadGap),
+          _buildColumn(paginator, index + 1, pageSize, style, scaler),
+        ],
+      ),
+    );
   }
 
   @override
@@ -185,53 +233,62 @@ class TxtReaderViewState extends State<TxtReaderView> {
       child: SafeArea(
         child: LayoutBuilder(
           builder: (context, constraints) {
+            final viewport = constraints.biggest;
+            final spread = isWideSpread(viewport);
+            final contentWidth =
+                (viewport.width - _horizontalPadding * 2).clamp(1.0, double.infinity);
             final pageSize = Size(
-              (constraints.maxWidth - _horizontalPadding * 2).clamp(1.0, double.infinity),
-              (constraints.maxHeight - _verticalPadding * 2).clamp(1.0, double.infinity),
+              spread
+                  ? ((contentWidth - _spreadGap) / 2).clamp(1.0, double.infinity)
+                  : contentWidth,
+              (viewport.height - _verticalPadding * 2).clamp(1.0, double.infinity),
             );
             final paginator = _ensurePaginator(text, pageSize, palette, scaler);
-            var page = paginator.pageAt(_pageIndex);
-            if (page == null) {
+            if (paginator.pageAt(_pageIndex) == null) {
               _pageIndex = 0;
-              page = paginator.pageAt(0);
             }
-            final pageText = page == null ? '' : paginator.pageDisplayText(page);
+            final step = spread ? 2 : 1;
             final style = TextStyle(
               fontSize: widget.settings.fontSize,
               height: widget.settings.lineHeight,
               color: palette.foreground,
             );
+            final hasNext = paginator.pageAt(_pageIndex + step) != null;
+            final hasPrev = _pageIndex - step >= 0;
 
-            return GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapUp: (details) => _handleTap(constraints.biggest, details.localPosition),
-              onHorizontalDragEnd: (details) {
-                final velocity = details.primaryVelocity ?? 0;
-                if (velocity < -250) {
-                  _nextPage();
-                } else if (velocity > 250) {
-                  _prevPage();
-                }
-              },
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: _horizontalPadding,
-                  vertical: _verticalPadding,
-                ),
-                child: Align(
-                  alignment: Alignment.topLeft,
-                  child: SizedBox(
-                    width: pageSize.width,
-                    height: pageSize.height,
-                    child: RichText(
-                      text: TextSpan(text: pageText, style: style),
-                      textScaler: scaler,
-                      softWrap: true,
-                      overflow: TextOverflow.clip,
-                    ),
-                  ),
-                ),
+            return PageCurlView(
+              page: _buildSheet(
+                paginator: paginator,
+                index: _pageIndex,
+                spread: spread,
+                pageSize: pageSize,
+                style: style,
+                scaler: scaler,
               ),
+              nextPage: hasNext
+                  ? _buildSheet(
+                      paginator: paginator,
+                      index: _pageIndex + step,
+                      spread: spread,
+                      pageSize: pageSize,
+                      style: style,
+                      scaler: scaler,
+                    )
+                  : null,
+              previousPage: hasPrev
+                  ? _buildSheet(
+                      paginator: paginator,
+                      index: _pageIndex - step,
+                      spread: spread,
+                      pageSize: pageSize,
+                      style: style,
+                      scaler: scaler,
+                    )
+                  : null,
+              onTurnNext: () => _goToPage(_pageIndex + step),
+              onTurnPrevious: () => _goToPage(_pageIndex - step),
+              onCenterTap: widget.onCenterTap,
+              background: palette.background,
             );
           },
         ),

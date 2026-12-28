@@ -7,6 +7,7 @@ import 'package:ebook_reader/data/models/book.dart';
 import 'package:ebook_reader/data/models/reader_settings.dart';
 import 'package:ebook_reader/data/models/reading_progress.dart';
 import 'package:ebook_reader/features/reader/reader_page.dart';
+import 'package:ebook_reader/features/reader/txt/txt_paginator.dart';
 import 'package:ebook_reader/state/settings_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -111,6 +112,15 @@ void main() {
     return '';
   }
 
+  /// 当前渲染树中所有正文页文本（双页模式或翻页动画中可能多于一段）
+  List<String> visiblePageTexts(WidgetTester tester) {
+    return tester
+        .widgetList<RichText>(find.byType(RichText))
+        .map((rich) => rich.text.toPlainText())
+        .where((plain) => plain.contains('分页测试文本'))
+        .toList();
+  }
+
   double overlayOpacity(WidgetTester tester) {
     final bars = tester
         .widgetList<AnimatedOpacity>(find.byType(AnimatedOpacity))
@@ -147,9 +157,9 @@ void main() {
     await openReader(tester, book);
 
     final firstPage = currentPageText(tester);
-    // 点击右侧区域翻到下一页
+    // 点击右侧区域翻到下一页（点击会播放卷页动画，动画结束后提交翻页）
     await tester.tapAt(const Offset(740, 300));
-    await tester.pump();
+    await tester.pumpAndSettle();
     final secondPage = currentPageText(tester);
     expect(secondPage, isNotEmpty);
     expect(secondPage, isNot(equals(firstPage)));
@@ -237,6 +247,112 @@ void main() {
     // 关闭书签面板
     await tester.tapAt(const Offset(400, 60));
     await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 700));
+    await settleAsync(tester, rounds: 3);
+  });
+
+  testWidgets('宽屏横向自动双页展示，翻页一次前进两页', (tester) async {
+    final book = await seedTxtBook(tester);
+    await openReader(tester, book);
+
+    // 默认测试窗口 800x600 为宽屏：左右两列并排，列宽 (800-48-32)/2=360，页高 600-48=552
+    final paginator = TxtPaginator(
+      text: buildLongText(),
+      textStyle: const TextStyle(fontSize: 20, height: 1.7),
+      maxWidth: 360,
+      maxHeight: 552,
+    );
+    final expected = <String>[];
+    for (var i = 0; i < 3; i++) {
+      final page = paginator.pageAt(i);
+      expect(page, isNotNull);
+      expected.add(paginator.pageDisplayText(page!));
+    }
+
+    final initial = visiblePageTexts(tester);
+    expect(initial.length, 2);
+    expect(initial[0], expected[0]);
+    expect(initial[1], expected[1]);
+
+    // 点击右侧翻页，双页模式一次前进两页
+    await tester.tapAt(const Offset(740, 300));
+    await tester.pumpAndSettle();
+    final afterNext = visiblePageTexts(tester);
+    expect(afterNext.length, 2);
+    expect(afterNext[0], expected[2]);
+
+    // 进度 locator 记录左页起始偏移
+    await tester.pump(const Duration(milliseconds: 700));
+    await settleAsync(tester, rounds: 4);
+    final progress = await tester.runAsync(() => repository.getProgress(book.id!));
+    expect(progress, isNotNull);
+    expect(progress!.locator, '${paginator.pageAt(2)!.start}');
+
+    // 点击左侧回到第一屏
+    await tester.tapAt(const Offset(60, 300));
+    await tester.pumpAndSettle();
+    final afterPrev = visiblePageTexts(tester);
+    expect(afterPrev.length, 2);
+    expect(afterPrev[0], expected[0]);
+    await tester.pump(const Duration(milliseconds: 700));
+    await settleAsync(tester, rounds: 3);
+  });
+
+  testWidgets('窄屏保持单页阅读', (tester) async {
+    tester.view.physicalSize = const Size(400, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final book = await seedTxtBook(tester);
+    await openReader(tester, book);
+
+    // 竖屏窄屏：单列宽度 400-48=352，页高 800-48=752
+    final paginator = TxtPaginator(
+      text: buildLongText(),
+      textStyle: const TextStyle(fontSize: 20, height: 1.7),
+      maxWidth: 352,
+      maxHeight: 752,
+    );
+    final first = paginator.pageDisplayText(paginator.pageAt(0)!);
+    final second = paginator.pageDisplayText(paginator.pageAt(1)!);
+
+    final initial = visiblePageTexts(tester);
+    expect(initial.length, 1);
+    expect(initial[0], first);
+
+    await tester.tapAt(const Offset(340, 400));
+    await tester.pumpAndSettle();
+    final after = visiblePageTexts(tester);
+    expect(after.length, 1);
+    expect(after[0], second);
+
+    await tester.pump(const Duration(milliseconds: 700));
+    await settleAsync(tester, rounds: 3);
+  });
+
+  testWidgets('横向拖动时页面跟随卷起，松手后完成翻页', (tester) async {
+    final book = await seedTxtBook(tester);
+    await openReader(tester, book);
+
+    final initial = visiblePageTexts(tester);
+    expect(initial.length, 2);
+
+    final gesture = await tester.startGesture(const Offset(760, 500));
+    await gesture.moveBy(const Offset(-30, 0));
+    await tester.pump(const Duration(milliseconds: 40));
+    await gesture.moveBy(const Offset(-300, 0));
+    await tester.pump(const Duration(milliseconds: 40));
+
+    // 拖动过程中：下层为下一屏内容，上层为被卷起的当前屏
+    final dragging = visiblePageTexts(tester);
+    expect(dragging.length, 4);
+
+    await gesture.up();
+    await tester.pumpAndSettle();
+    final after = visiblePageTexts(tester);
+    expect(after.length, 2);
+    expect(after[0], isNot(equals(initial[0])));
+
     await tester.pump(const Duration(milliseconds: 700));
     await settleAsync(tester, rounds: 3);
   });

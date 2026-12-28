@@ -1,8 +1,14 @@
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:pdfx/pdfx.dart';
 
 import '../../../core/reading_theme.dart';
 import '../../../data/models/reader_settings.dart';
+import '../reader_layout.dart';
+import '../widgets/page_curl_view.dart';
+import 'pdf_page_cache.dart';
+import 'pdf_render_utils.dart';
 
 class PdfReaderView extends StatefulWidget {
   const PdfReaderView({
@@ -27,72 +33,100 @@ class PdfReaderView extends StatefulWidget {
 }
 
 class PdfReaderViewState extends State<PdfReaderView> {
-  late final Future<PdfDocument> _documentFuture;
-  late final PdfController _controller;
-  bool _loaded = false;
-  int? _pageCount;
-  String? _error;
-  Offset? _tapDownPosition;
-  DateTime? _tapDownTime;
+  static const double _horizontalPadding = 16;
+  static const double _verticalPadding = 12;
+  static const double _spreadGap = 16;
 
-  int get _initialPageNumber {
-    final parsed = int.tryParse(widget.initialLocator ?? '');
-    if (parsed == null || parsed < 0) return 1;
-    return parsed + 1;
-  }
+  PdfDocument? _document;
+  PdfPageCache? _cache;
+  bool _loading = true;
+  String? _error;
+  int _total = 0;
+
+  /// 当前屏左上角页面的 0 基页码。
+  int _index = 0;
+  int _initialIndex = 0;
 
   @override
   void initState() {
     super.initState();
-    _documentFuture = PdfDocument.openFile(widget.filePath);
-    _controller = PdfController(
-      document: _documentFuture,
-      initialPage: _initialPageNumber,
-    );
+    final parsed = int.tryParse(widget.initialLocator ?? '') ?? 0;
+    _initialIndex = parsed < 0 ? 0 : parsed;
+    _open();
+  }
+
+  Future<void> _open() async {
+    try {
+      final document = await PdfDocument.openFile(widget.filePath);
+      if (!mounted) {
+        await document.close();
+        return;
+      }
+      final total = document.pagesCount;
+      final cache = PdfPageCache(document)..addListener(_onCacheChanged);
+      setState(() {
+        _document = document;
+        _cache = cache;
+        _total = total;
+        _index = _initialIndex >= total ? (total > 0 ? total - 1 : 0) : _initialIndex;
+        _loading = false;
+      });
+      widget.onPageCount?.call(total);
+      _emitCurrent();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _error = '无法打开 PDF：文件损坏或格式不受支持';
+        _loading = false;
+      });
+    }
+  }
+
+  void _onCacheChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
-    _controller.dispose();
-    _documentFuture.then((document) => document.close()).catchError((_) {});
+    final cache = _cache;
+    if (cache != null) {
+      cache.removeListener(_onCacheChanged);
+      cache.dispose();
+    }
+    final document = _document;
+    if (document != null) {
+      document.close().catchError((_) {});
+    }
     super.dispose();
   }
 
-  void _emitCurrent(int page) {
-    final total = _pageCount;
-    if (total == null || total <= 0) return;
-    final percent = (page / total).clamp(0.0, 1.0);
-    widget.onLocatorChanged('${page - 1}', percent);
+  void _emitCurrent() {
+    final total = _total;
+    if (total <= 0) return;
+    final pageNumber = _index + 1;
+    final percent = (pageNumber / total).clamp(0.0, 1.0);
+    widget.onLocatorChanged('$_index', percent);
   }
 
   void jumpTo(String locator) {
     final parsed = int.tryParse(locator);
-    final total = _pageCount;
-    if (parsed == null || !_loaded || total == null || total <= 0) return;
-    final target = (parsed + 1).clamp(1, total);
-    _controller.animateToPage(
-      target,
-      duration: const Duration(milliseconds: 150),
-      curve: Curves.easeOut,
-    );
+    if (parsed == null || _document == null || _total <= 0) return;
+    final target = parsed.clamp(0, _total - 1);
+    if (target == _index) return;
+    setState(() => _index = target);
+    _emitCurrent();
   }
 
-  void _onPointerDown(PointerDownEvent event) {
-    _tapDownPosition = event.localPosition;
-    _tapDownTime = DateTime.now();
+  void _turnBy(int step) {
+    final target = _index + step;
+    if (target < 0 || target >= _total) return;
+    setState(() => _index = target);
+    _emitCurrent();
   }
 
-  void _onPointerUp(PointerUpEvent event) {
-    final down = _tapDownPosition;
-    final time = _tapDownTime;
-    _tapDownPosition = null;
-    _tapDownTime = null;
-    if (down == null || time == null) return;
-    final delta = event.localPosition - down;
-    if (delta.distance < 12 &&
-        DateTime.now().difference(time) < const Duration(milliseconds: 300)) {
-      widget.onCenterTap();
-    }
+  void _requestPage(PdfPageCache cache, int index, Size box) {
+    if (index < 0 || index >= _total) return;
+    cache.request(index, box);
   }
 
   @override
@@ -111,37 +145,135 @@ class PdfReaderViewState extends State<PdfReaderView> {
         ),
       );
     }
+    final cache = _cache;
+    if (_loading || cache == null) {
+      return Container(
+        color: palette.background,
+        alignment: Alignment.center,
+        child: CircularProgressIndicator(color: palette.secondary),
+      );
+    }
     return Container(
       color: palette.background,
-      child: Listener(
-        onPointerDown: _onPointerDown,
-        onPointerUp: _onPointerUp,
-        child: PdfView(
-          controller: _controller,
-          scrollDirection: Axis.horizontal,
-          backgroundDecoration: BoxDecoration(color: palette.background),
-          onDocumentLoaded: (document) {
-            if (!mounted) return;
-            _loaded = true;
-            final total = document.pagesCount;
-            _pageCount = total;
-            widget.onPageCount?.call(total);
-            var current = _controller.page;
-            if (current < 1) current = 1;
-            if (current > total) {
-              current = total;
-              _controller.jumpToPage(total);
+      child: SafeArea(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final viewport = constraints.biggest;
+            final spread = isWideSpread(viewport);
+            final step = spread ? 2 : 1;
+            final contentWidth =
+                (viewport.width - _horizontalPadding * 2).clamp(1.0, double.infinity);
+            final contentHeight =
+                (viewport.height - _verticalPadding * 2).clamp(1.0, double.infinity);
+            final columnWidth = spread
+                ? ((contentWidth - _spreadGap) / 2).clamp(1.0, double.infinity)
+                : contentWidth;
+            final slot = Size(columnWidth, contentHeight);
+            final ratio = (MediaQuery.maybeOf(context)?.devicePixelRatio ?? 1.0)
+                .clamp(1.0, 2.0)
+                .toDouble();
+            final box = computePdfRenderBox(
+              Size(slot.width * ratio, slot.height * ratio),
+            );
+
+            // 预渲染当前屏以及前后屏涉及到的页面
+            for (var offset = -1; offset <= 1; offset++) {
+              final base = _index + offset * step;
+              for (var i = 0; i < step; i++) {
+                _requestPage(cache, base + i, box);
+              }
             }
-            _emitCurrent(current);
-          },
-          onPageChanged: (page) {
-            _emitCurrent(page);
-          },
-          onDocumentError: (error) {
-            if (!mounted) return;
-            setState(() => _error = '无法打开 PDF：文件损坏或格式不受支持');
+
+            Widget pageSlot(int pageIndex) {
+              return SizedBox(
+                width: slot.width,
+                height: slot.height,
+                child: pageIndex < 0 || pageIndex >= _total
+                    ? null
+                    : _PdfPageSlot(cache: cache, index: pageIndex, palette: palette),
+              );
+            }
+
+            Widget buildSheet(int base) {
+              if (!spread) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: _horizontalPadding,
+                    vertical: _verticalPadding,
+                  ),
+                  child: pageSlot(base),
+                );
+              }
+              return Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: _horizontalPadding,
+                  vertical: _verticalPadding,
+                ),
+                child: Row(
+                  children: [
+                    pageSlot(base),
+                    const SizedBox(width: _spreadGap),
+                    pageSlot(base + 1),
+                  ],
+                ),
+              );
+            }
+
+            final hasNext = _index + step < _total;
+            final hasPrev = _index - step >= 0;
+            return PageCurlView(
+              page: buildSheet(_index),
+              nextPage: hasNext ? buildSheet(_index + step) : null,
+              previousPage: hasPrev ? buildSheet(_index - step) : null,
+              onTurnNext: () => _turnBy(step),
+              onTurnPrevious: () => _turnBy(-step),
+              onCenterTap: widget.onCenterTap,
+              background: palette.background,
+            );
           },
         ),
+      ),
+    );
+  }
+}
+
+class _PdfPageSlot extends StatelessWidget {
+  const _PdfPageSlot({
+    required this.cache,
+    required this.index,
+    required this.palette,
+  });
+
+  final PdfPageCache cache;
+  final int index;
+  final ReadingPalette palette;
+
+  @override
+  Widget build(BuildContext context) {
+    final Uint8List? bytes = cache.bytesOf(index);
+    if (bytes != null) {
+      return Center(
+        child: Image.memory(
+          bytes,
+          fit: BoxFit.contain,
+          gaplessPlayback: true,
+          filterQuality: FilterQuality.medium,
+        ),
+      );
+    }
+    if (cache.hasError(index)) {
+      return Center(
+        child: Text(
+          '第 ${index + 1} 页渲染失败',
+          style: TextStyle(fontSize: 13, color: palette.secondary),
+        ),
+      );
+    }
+    return Center(
+      child: SizedBox(
+        width: 24,
+        height: 24,
+        child: CircularProgressIndicator(strokeWidth: 2.4, color: palette.secondary),
       ),
     );
   }
