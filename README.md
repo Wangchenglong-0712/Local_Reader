@@ -4,11 +4,6 @@
 
 当前版本：`v0.1.0`，最低支持 Android 7.0（API 24）。
 
-## 下载安装
-
-- Release 页面：<https://github.com/Wangchenglong-0712/Local_Reader/releases>
-- 直接下载 APK：[ebook_reader-v0.1.0.apk](https://github.com/Wangchenglong-0712/Local_Reader/releases/download/v0.1.0/ebook_reader-v0.1.0.apk)
-
 > 当前 release 构建使用默认调试签名，仅用于个人侧载安装，不用于应用商店分发。
 
 ## 功能特性
